@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>The Stare</title>
+<link rel="stylesheet" href="https://pyscript.net/releases/2025.11.1/core.css">
+<script type="module" src="https://pyscript.net/releases/2025.11.1/core.js"></script>
+<style>
+  html, body {
+    margin: 0; height: 100%; background: #000; overflow: hidden;
+    touch-action: none; overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #stage { position: fixed; inset: 0; overflow: hidden; background: #050505; }
+  #zoom  { position: absolute; inset: 0; transform-origin: 50% 48%; will-change: transform; }
+  #zoom svg { width: 100%; height: 100%; display: block; overflow: visible; }
+  #vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at 50% 50%, rgba(0,0,0,0) 40%, rgba(0,0,0,.55) 78%, #000 100%);
+  }
+  #loader {
+    position: fixed; inset: 0; z-index: 10;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px;
+    background: #000; color: #aaa; font: 14px/1.4 system-ui, sans-serif; letter-spacing: .2em;
+    text-transform: uppercase; transition: opacity 1.4s ease;
+  }
+  #loader.gone { opacity: 0; pointer-events: none; }
+  .ring {
+    width: 44px; height: 44px; border-radius: 50%;
+    border: 2px solid #2a2a2a; border-top-color: #eee;
+    animation: spin 1s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #hint {
+    position: fixed; left: 0; right: 0; z-index: 5; pointer-events: none;
+    bottom: max(32px, env(safe-area-inset-bottom));
+    text-align: center; color: #ddd; font: 13px system-ui, sans-serif;
+    letter-spacing: .3em; text-transform: uppercase;
+    opacity: 0; transition: opacity 1.2s;
+  }
+  #hint.show { animation: pulse 2.8s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity: .75; } 50% { opacity: .25; } }
+</style>
+</head>
+<body>
+<div id="stage"><div id="zoom"></div></div>
+<div id="vignette"></div>
+<div id="hint">tap to wake</div>
+<div id="loader"><div class="ring"></div><div>Waking up&hellip;</div></div>
+
+<script type="py">
+# ---------------------------------------------------------------
+#  The Stare: two eyes drawn as SVG vectors with Python (PyScript)
+# ---------------------------------------------------------------
+import math, random
+from pyscript import document, window
+from pyodide.ffi import create_proxy
+
+random.seed(11)          # same hand-drawn look on every load
+
+# ---------- small helpers ----------
+def P(p):            return f"{p[0]:.1f},{p[1]:.1f}"
+def lerp(a, b, t):   return a + (b - a) * t
+def lerp2(p, q, t):  return (lerp(p[0], q[0], t), lerp(p[1], q[1], t))
+def clamp(v, a, b):  return a if v < a else b if v > b else v
+def smooth(x):       x = clamp(x, 0.0, 1.0); return x * x * (3 - 2 * x)
+def unit(x, y):      l = math.hypot(x, y) or 1.0; return (x / l, y / l)
+
+def cubic(p0, p1, p2, p3, t):
+    u = 1 - t
+    a, b, c, d = u*u*u, 3*u*u*t, 3*u*t*t, t*t*t
+    return (a*p0[0] + b*p1[0] + c*p2[0] + d*p3[0],
+            a*p0[1] + b*p1[1] + c*p2[1] + d*p3[1])
+
+def cubic_d(p0, p1, p2, p3, t):
+    u = 1 - t
+    a, b, c = 3*u*u, 6*u*t, 3*t*t
+    return (a*(p1[0]-p0[0]) + b*(p2[0]-p1[0]) + c*(p3[0]-p2[0]),
+            a*(p1[1]-p0[1]) + b*(p2[1]-p1[1]) + c*(p3[1]-p2[1]))
+
+def quad(p0, p1, p2, t):
+    u = 1 - t
+    return (u*u*p0[0] + 2*u*t*p1[0] + t*t*p2[0], u*u*p0[1] + 2*u*t*p1[1] + t*t*p2[1])
+
+def quad_d(p0, p1, p2, t):
+    return (2*(1-t)*(p1[0]-p0[0]) + 2*t*(p2[0]-p1[0]),
+            2*(1-t)*(p1[1]-p0[1]) + 2*t*(p2[1]-p1[1]))
+
+# ---------- eye geometry (local coords, origin = iris at rest) ----------
+# x < 0 is the outer corner, x > 0 the inner corner (toward the nose).
+# The right eye reuses it, mirrored with scale(-1, 1).
+O = (-148.0, 28.0)                         # outer corner
+I = (142.0, 45.0)                          # inner corner
+UP_OPEN = ((-115.0, -76.0), (75.0, -99.0))
+UP_SHUT = ((-95.0, 85.0), (95.0, 90.0))    # equals lower lid: fully closed
+LOW     = ((95.0, 90.0), (-95.0, 85.0))    # lower lid, I -> O
+CREASE  = ((-150.0, 18.0), (-118.0, -122.0), (88.0, -148.0), (148.0, 36.0))
+CREASE_SHUT = ((-112.0, -22.0), (92.0, -28.0))
+BROW    = ((165.0, -140.0), (-10.0, -232.0), (-238.0, -152.0))   # inner -> outer
+R_IRIS  = 70.0
+EYES    = [dict(cx=215.0, cy=425.0, s=1), dict(cx=850.0, cy=432.0, s=-1)]
+BINDI   = (532.0, 292.0)
+
+def lid_ctrl(o):
+    return lerp2(UP_SHUT[0], UP_OPEN[0], o), lerp2(UP_SHUT[1], UP_OPEN[1], o)
+
+def opening_d(c1, c2):
+    return f"M{P(O)}C{P(c1)} {P(c2)} {P(I)}C{P(LOW[0])} {P(LOW[1])} {P(O)}Z"
+
+def upper_d(c1, c2):
+    return f"M{P(O)}C{P(c1)} {P(c2)} {P(I)}"
+
+def lidfill_d(c1, c2):
+    a, b = UP_OPEN
+    return f"M{P(O)}C{P(a)} {P(b)} {P(I)}C{P(c2)} {P(c1)} {P(O)}Z"
+
+def crease_d(o):
+    oo = clamp(o, 0.0, 1.15)
+    c1 = lerp2(CREASE_SHUT[0], CREASE[1], oo)
+    c2 = lerp2(CREASE_SHUT[1], CREASE[2], oo)
+    return f"M{P(CREASE[0])}C{P(c1)} {P(c2)} {P(CREASE[3])}"
+
+# ---------- lashes ----------
+def lash_shape(B, a, L, curl, w):
+    """One tapered, curved lash as a filled sliver."""
+    d0 = (math.cos(a), math.sin(a))
+    d1 = (math.cos(a - curl), math.sin(a - curl))
+    px, py = -d0[1] * w, d0[0] * w
+    cx, cy = B[0] + d0[0] * L * 0.55, B[1] + d0[1] * L * 0.55
+    tx, ty = cx + d1[0] * L * 0.5, cy + d1[1] * L * 0.5
+    return (f"M{B[0]-px:.1f},{B[1]-py:.1f}Q{cx-px*0.45:.1f},{cy-py*0.45:.1f} {tx:.1f},{ty:.1f}"
+            f"Q{cx+px*0.45:.1f},{cy+py*0.45:.1f} {B[0]+px:.1f},{B[1]+py:.1f}Z")
+
+def make_upper_params():
+    ps, n = [], 92
+    for k in range(n):
+        t = clamp((k + random.uniform(-0.45, 0.45)) / (n - 1), 0.015, 0.975)  # 0 = outer
+        L = (15 + 38 * math.exp(-((t - 0.3) / 0.32) ** 2)) * random.uniform(0.72, 1.12)
+        bias = math.radians(6 + 40 * (1 - t)) + random.uniform(-0.13, 0.13)
+        curl = math.radians(random.uniform(15, 40))
+        w = random.uniform(0.65, 1.25)
+        ps.append((t, L, bias, curl, w))
+    return ps
+
+SHUT_ROT = math.radians(125)
+
+def upper_lashes(ps, c1, c2, o):
+    close = 1 - clamp(o, 0.0, 1.0)
+    rot, flip = close * SHUT_ROT, 1 - 2 * close
+    out = []
+    for t, L, bias, curl, w in ps:
+        B = cubic(O, c1, c2, I, t)
+        T = unit(*cubic_d(O, c1, c2, I, t))
+        n = (T[1], -T[0])                           # normal pointing away from the eye
+        a = math.atan2(n[1], n[0]) - bias - rot     # sweep outward; droop when shut
+        out.append(lash_shape((B[0] + n[0], B[1] + n[1]), a, L, curl * flip, w))
+    return "".join(out)
+
+def lower_lashes():
+    out, n = [], 48
+    for k in range(n):
+        t = clamp((k + random.uniform(-0.4, 0.4)) / (n - 1), 0.04, 0.97)  # 0 = inner
+        B = cubic(I, LOW[0], LOW[1], O, t)
+        T = unit(*cubic_d(I, LOW[0], LOW[1], O, t))
+        a = math.atan2(-T[0], T[1]) + math.radians(8 + 32 * t) + random.uniform(-0.15, 0.15)
+        L = (4 + 15 * math.exp(-((t - 0.7) / 0.25) ** 2)) * random.uniform(0.6, 1.15)
+        out.append(lash_shape((B[0], B[1] + 1.5), a, L,
+                              -math.radians(random.uniform(5, 18)), random.uniform(0.35, 0.7)))
+    return "".join(out)
+
+# ---------- eyebrow: hundreds of fine hairs ----------
+def brow_th(u): return 10 + 56 * (1 - u) ** 0.7
+
+def build_brow():
+
+    styles = [("#000", 1.6, 0.5), ("#080808", 1.15, 0.8), ("#161616", 0.85, 0.8), ("#333", 0.6, 0.65)]
+    buckets = [[] for _ in styles]
+    for _ in range(1500):
+        u = random.random()
+        if u < 0.1 and random.random() > 0.35 + 6.5 * u: continue   # feathered inner end
+        v = random.random() + random.random() - 1.0          # denser in the middle
+        if random.random() < 0.06: v *= 1.35                  # a few strays
+        c = quad(*BROW, u); T = unit(*quad_d(*BROW, u)); N = (-T[1], T[0])
+        h = brow_th(u) * 0.5
+        base = (c[0] + N[0]*v*h, c[1] + N[1]*v*h)
+        # inner hairs stand up, outer ones lie flat, the tail droops
+        up = math.radians(lerp(64, 6, clamp(u / 0.4, 0, 1))) - v * math.radians(16) + random.uniform(-0.17, 0.17)
+        if u > 0.78: up -= (u - 0.78) * 1.1
+        ca, sa = math.cos(up), math.sin(up)
+        D = (T[0]*ca - T[1]*sa, T[0]*sa + T[1]*ca)
+        L = random.uniform(8, 17) * (1 + 0.4 * u)
+        perp = (-D[1], D[0]); bend = random.uniform(0.03, 0.15) * L
+        ctrl = (base[0] + D[0]*L*0.5 + perp[0]*bend, base[1] + D[1]*L*0.5 + perp[1]*bend)
+        tip = (base[0] + D[0]*L, base[1] + D[1]*L)
+        k = 3 if abs(v) > 0.85 else random.choice((0, 1, 1, 2, 2, 2))
+        buckets[k].append(f"M{P(base)}Q{P(ctrl)} {P(tip)}")
+    out = []
+    for (col, w, op), b in zip(styles, buckets):
+        out.append(f'<path d="{"".join(b)}" fill="none" stroke="{col}" stroke-width="{w}" '
+                   f'stroke-opacity="{op}" stroke-linecap="round"/>')
+    return "".join(out)
+
+# ---------- iris ----------
+def build_iris(i):
+    R = R_IRIS
+    out = [f'<circle r="{R}" fill="url(#irisG)"/>']
+    styles = [("#c8c8c8", 0.8, 0.28), ("#9a9a9a", 0.9, 0.38), ("#e8e8e8", 0.5, 0.3), ("#000", 1.2, 0.5)]
+    buckets = [[] for _ in styles]
+    n = 240
+    for k in range(n):
+        a = k / n * 2 * math.pi + random.uniform(-0.01, 0.01)
+        r1, r2 = random.uniform(19, 27), R - random.uniform(4, 16)
+        w = random.uniform(-0.07, 0.07); rm = (r1 + r2) / 2
+        p1 = (r1*math.cos(a), r1*math.sin(a))
+        pc = (rm*math.cos(a+w), rm*math.sin(a+w))
+        p2 = (r2*math.cos(a+w*0.3), r2*math.sin(a+w*0.3))
+        buckets[random.choice((0, 1, 1, 2, 3, 3))].append(f"M{P(p1)}Q{P(pc)} {P(p2)}")
+    for (col, sw, op), b in zip(styles, buckets):
+        out.append(f'<path d="{"".join(b)}" fill="none" stroke="{col}" stroke-width="{sw}" stroke-opacity="{op}"/>')
+    ring = []
+    for k in range(60):
+        a = k / 60 * 2 * math.pi; r = 34 + random.uniform(-3, 4)
+        ring.append(P((r*math.cos(a), r*math.sin(a))))
+    out.append(f'<path d="M{"L".join(ring)}Z" fill="none" stroke="#a8a8a8" stroke-width="2.2" '
+               f'stroke-opacity="0.35" stroke-linejoin="round"/>')
+    for _ in range(16):                                   # little crypts
+        a = random.uniform(0, 2*math.pi); r = random.uniform(40, 60)
+        x, y = r*math.cos(a), r*math.sin(a)
+        out.append(f'<ellipse cx="{x:.1f}" cy="{y:.1f}" rx="{random.uniform(3,7):.1f}" ry="{random.uniform(1.5,3):.1f}" '
+                   f'transform="rotate({math.degrees(a)+90:.0f} {x:.1f} {y:.1f})" fill="#000" fill-opacity="0.35"/>')
+    out.append(f'<circle r="{R-7}" fill="none" stroke="#000" stroke-width="12" stroke-opacity="0.45"/>')
+    out.append(f'<circle r="{R-1.5}" fill="none" stroke="#000" stroke-width="3.5" stroke-opacity="0.9"/>')
+    out.append(f'<circle id="pupil{i}" r="26" fill="url(#pupilG)"/>')
+    out.append('<ellipse cx="-22" cy="-28" rx="32" ry="16" transform="rotate(-35 -22 -28)" fill="#fff" fill-opacity="0.05"/>')
+    return "".join(out)
+
+def build_veins():
+    out = []
+    for _ in range(8):
+        side = random.choice((-1, 1))
+        x0, y0 = side * random.uniform(118, 150), random.uniform(-10, 45)
+        x1, y1 = side * random.uniform(72, 100), y0 + random.uniform(-25, 25)
+        cx, cy = (x0 + x1) / 2 + random.uniform(-10, 10), (y0 + y1) / 2 + random.uniform(-12, 12)
+        out.append(f"M{x0:.1f},{y0:.1f}Q{cx:.1f},{cy:.1f} {x1:.1f},{y1:.1f}")
+    return f'<path d="{"".join(out)}" fill="none" stroke="#666" stroke-width="0.7" stroke-opacity="0.45"/>'
+
+# ---------- one complete eye (with brow) ----------
+UPPER_PARAMS = []
+
+def build_eye(i, e):
+    s = e["s"]
+    UPPER_PARAMS.append(make_upper_params())
+    hx = -17 * s          # light source stays on the viewer's upper-left for both eyes
+    g = [f'<g transform="translate({e["cx"]} {e["cy"]}) scale({s} 1)">']
+    # skin shading around the socket
+    g.append('<ellipse cx="15" cy="10" rx="230" ry="155" fill="url(#sockG)" opacity="0.85"/>'
+             '<ellipse cx="135" cy="-40" rx="70" ry="95" fill="url(#sockG)" opacity="0.8"/>'
+             '<ellipse cx="-50" cy="-125" rx="150" ry="38" fill="url(#hiG)" opacity="0.35"/>'
+             '<ellipse cx="-10" cy="140" rx="160" ry="42" fill="url(#hiG)" opacity="0.3"/>')
+    g.append(f'<g id="brow{i}">{build_brow()}</g>')
+    g.append(f'<path id="crease{i}" fill="none" stroke="#000" stroke-width="2.4" stroke-opacity="0.18" stroke-linecap="round"/>')
+    g.append(f'<path id="lidf{i}" fill="url(#lidG)"/>')
+    # the eyeball, clipped by the lids
+    g.append(f'<g clip-path="url(#clip{i})">'
+             f'<rect x="-170" y="-140" width="340" height="280" fill="url(#scleraG)"/>'
+             f'<g id="ball{i}">{build_veins()}<g id="iris{i}">{build_iris(i)}</g></g>'
+             '<ellipse cx="132" cy="40" rx="15" ry="11" fill="#8f8f8f" fill-opacity="0.85"/>'
+             '<ellipse cx="128" cy="36" rx="4" ry="2.5" fill="#fff" fill-opacity="0.75"/>'
+             f'<use href="#ul{i}" fill="none" stroke="#000" stroke-width="34" stroke-opacity="0.10"/>'
+             f'<use href="#ul{i}" fill="none" stroke="#000" stroke-width="16" stroke-opacity="0.16"/>'
+             f'<use href="#ul{i}" fill="none" stroke="#000" stroke-width="6" stroke-opacity="0.25"/>'
+             f'<path d="M{P(I)}C{P(LOW[0])} {P(LOW[1])} {P(O)}" fill="none" stroke="#000" stroke-width="9" stroke-opacity="0.12"/>'
+             f'<g id="hl{i}"><circle cx="{hx}" cy="-20" r="17" fill="#fff" fill-opacity="0.10"/>'
+             f'<ellipse cx="{hx}" cy="-20" rx="8.5" ry="7.5" fill="#fff"/>'
+             f'<circle cx="{18*s}" cy="20" r="2.4" fill="#fff" fill-opacity="0.45"/></g>'
+             '</g>')
+    # lid margins and lashes
+    lowd = f"M{P(I)}C{P(LOW[0])} {P(LOW[1])} {P(O)}"
+    g.append(f'<path d="{lowd}" fill="none" stroke="#e6e6e6" stroke-width="2.6" stroke-opacity="0.55"/>')
+    g.append(f'<path d="{lowd}" transform="translate(0 2.2)" fill="none" stroke="#111" stroke-width="1.3" stroke-opacity="0.75"/>')
+    g.append(f'<path d="{lower_lashes()}" fill="#111" fill-opacity="0.85"/>')
+    g.append(f'<use href="#ul{i}" fill="none" stroke="#070707" stroke-width="5.5" stroke-linecap="round"/>')
+    g.append(f'<path id="lash{i}" fill="#050505"/>')
+    g.append('</g>')
+    return "".join(g)
+
+def build_svg():
+    defs = (
+        '<radialGradient id="faceG" gradientUnits="userSpaceOnUse" cx="535" cy="420" r="820">'
+        '<stop offset="0" stop-color="#c9c9c9"/><stop offset="0.35" stop-color="#adadad"/>'
+        '<stop offset="0.6" stop-color="#777"/><stop offset="0.82" stop-color="#2a2a2a"/>'
+        '<stop offset="1" stop-color="#050505"/></radialGradient>'
+        '<radialGradient id="sockG"><stop offset="0" stop-color="#000" stop-opacity="0.45"/>'
+        '<stop offset="0.6" stop-color="#000" stop-opacity="0.18"/><stop offset="1" stop-color="#000" stop-opacity="0"/></radialGradient>'
+        '<radialGradient id="hiG"><stop offset="0" stop-color="#fff" stop-opacity="0.55"/>'
+        '<stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>'
+        '<radialGradient id="scleraG" gradientUnits="userSpaceOnUse" cx="0" cy="0" fx="-15" fy="-20" r="175">'
+        '<stop offset="0" stop-color="#f6f6f6"/><stop offset="0.45" stop-color="#e4e4e4"/>'
+        '<stop offset="0.75" stop-color="#b4b4b4"/><stop offset="1" stop-color="#6a6a6a"/></radialGradient>'
+        '<radialGradient id="irisG" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="70">'
+        '<stop offset="0" stop-color="#0d0d0d"/><stop offset="0.3" stop-color="#262626"/>'
+        '<stop offset="0.55" stop-color="#3f3f3f"/><stop offset="0.8" stop-color="#2c2c2c"/>'
+        '<stop offset="0.95" stop-color="#141414"/><stop offset="1" stop-color="#050505"/></radialGradient>'
+        '<radialGradient id="pupilG"><stop offset="0" stop-color="#000"/><stop offset="0.85" stop-color="#020202"/>'
+        '<stop offset="1" stop-color="#151515"/></radialGradient>'
+        '<linearGradient id="lidG" gradientUnits="userSpaceOnUse" x1="0" y1="-100" x2="0" y2="90">'
+        '<stop offset="0.25" stop-color="#000" stop-opacity="0"/>'
+        '<stop offset="1" stop-color="#000" stop-opacity="0.14"/></linearGradient>'
+        '<radialGradient id="bindiG" cx="0.4" cy="0.35" r="0.7"><stop offset="0" stop-color="#2a2a2a"/>'
+        '<stop offset="0.6" stop-color="#050505"/><stop offset="1" stop-color="#000"/></radialGradient>'
+    )
+    for i in range(2):
+        defs += f'<clipPath id="clip{i}"><path id="cp{i}"/></clipPath><path id="ul{i}"/>'
+    bx, by = BINDI
+    body = [
+        '<rect x="-3000" y="-3000" width="7000" height="7000" fill="url(#faceG)"/>',
+        '<ellipse cx="535" cy="170" rx="380" ry="90" fill="url(#hiG)" opacity="0.35"/>',
+        '<ellipse cx="430" cy="560" rx="85" ry="170" fill="url(#sockG)" opacity="0.55"/>',
+        '<ellipse cx="640" cy="565" rx="85" ry="170" fill="url(#sockG)" opacity="0.55"/>',
+        '<ellipse cx="535" cy="390" rx="60" ry="120" fill="url(#hiG)" opacity="0.35"/>',
+        '<ellipse cx="535" cy="620" rx="68" ry="250" fill="url(#hiG)" opacity="0.75"/>',
+    ]
+    for i, e in enumerate(EYES):
+        body.append(build_eye(i, e))
+    body.append(f'<circle cx="{bx}" cy="{by+1.5}" r="16" fill="#000" fill-opacity="0.18"/>'
+                f'<circle cx="{bx}" cy="{by}" r="13" fill="url(#bindiG)"/>'
+                f'<ellipse cx="{bx-4}" cy="{by-5}" rx="4" ry="2.6" fill="#fff" fill-opacity="0.18"/>')
+    body.append('<path d="M468,120 C505,190 470,250 500,330 S520,420 505,470" fill="none" '
+                'stroke="#1d1d1d" stroke-width="0.9" stroke-opacity="0.3"/>')
+    return ('<svg id="art" xmlns="http://www.w3.org/2000/svg" viewBox="-40 110 1160 540" '
+            'preserveAspectRatio="xMidYMid meet">' + f"<defs>{defs}</defs>" + "".join(body) + "</svg>")
+
+# ---------- put it on the page ----------
+document.getElementById("zoom").innerHTML = build_svg()
+svg   = document.getElementById("art")
+zoomE = document.getElementById("zoom")
+hint  = document.getElementById("hint")
+
+def el(name): return document.getElementById(name)
+E = []
+for i, e in enumerate(EYES):
+    E.append(dict(e, cp=el(f"cp{i}"), ul=el(f"ul{i}"), lash=el(f"lash{i}"), crease=el(f"crease{i}"),
+                  lidf=el(f"lidf{i}"), ball=el(f"ball{i}"), iris=el(f"iris{i}"), hl=el(f"hl{i}"),
+                  pupil=el(f"pupil{i}"), brow=el(f"brow{i}"), ps=UPPER_PARAMS[i],
+                  gx=0.0, gy=0.0, last_o=-1.0))
+
+# ---------- animation state ----------
+S = dict(started=False, t0=0.0, prev=None, blinks=[], next_blink=0.0,
+         next_sacc=0.0, micro=(0.0, 0.0), glanced=False, pupil=31.0,
+         px=0.0, py=0.0, ptr_until=-1.0, clock=0.0)
+
+INTRO = [(0.0, 0.0), (1.2, 0.36), (1.7, 0.30), (2.0, 0.30), (3.4, 1.0)]
+def intro(s):
+    if s <= 0: return 0.0
+    for (a, va), (b, vb) in zip(INTRO, INTRO[1:]):
+        if s < b: return lerp(va, vb, smooth((s - a) / (b - a)))
+    return 1.0
+
+def blink_closure(s):
+    c, h, op = 0.08, 0.05, 0.17           # close, hold, open (seconds)
+    if s < 0: return 0.0
+    if s < c: x = s / c; return x * x
+    if s < c + h: return 1.0
+    if s < c + h + op: x = (s - c - h) / op; return (1 - x) ** 3
+    return 0.0
+
+MAXX, MAXY, Z = 40.0, 22.0, 320.0
+def gaze_for(cx, cy):
+    dx, dy = S["px"] - cx, S["py"] - cy
+    d = math.sqrt(dx*dx + dy*dy + Z*Z)
+    gx, gy = dx / d * MAXX * 1.7, dy / d * MAXY * 1.7
+    e = (gx / MAXX) ** 2 + (gy / MAXY) ** 2
+    if e > 1: k = 1 / math.sqrt(e); gx *= k; gy *= k
+    return gx, gy
+
+def update_lids(ev, o):
+    c1, c2 = lid_ctrl(o)
+    ev["cp"].setAttribute("d", opening_d(c1, c2))
+    ev["ul"].setAttribute("d", upper_d(c1, c2))
+    ev["lidf"].setAttribute("d", lidfill_d(c1, c2))
+    ev["crease"].setAttribute("d", crease_d(o))
+    ev["crease"].setAttribute("stroke-opacity", f"{0.05 + 0.13 * clamp(o, 0, 1):.3f}")
+    ev["lash"].setAttribute("d", upper_lashes(ev["ps"], c1, c2, o))
+
+def step(t):
+    dt = 0.016 if S["prev"] is None else clamp(t - S["prev"], 0.0, 0.05)
+    S["prev"] = t; S["clock"] = t
+
+    # very slow "breathing" zoom
+    z = 1.0 + 0.045 * (0.5 - 0.5 * math.cos(t * 2 * math.pi / 11.0))
+    zoomE.style.transform = f"scale({z:.4f})"
+
+    # how open are the eyes?
+    base, since = 0.0, 0.0
+    if S["started"]:
+        since = t - S["t0"]
+        base = intro(since)
+        if since > 3.6 and t >= S["next_blink"]:
+            S["blinks"].append(t)
+            if random.random() < 0.28: S["blinks"].append(t + 0.32)     # double blink
+            S["next_blink"] = t + random.uniform(3.0, 6.0) + 0.3
+    closure = 0.0
+    for b in S["blinks"]: closure = max(closure, blink_closure(t - b))
+    S["blinks"] = [b for b in S["blinks"] if t - b < 0.5]
+    open_ = base * (1 - closure) * (1 - 0.03 * (0.5 + 0.5 * math.sin(t * 0.27)))
+
+    # tiny saccades, an occasional glance away
+    if t >= S["next_sacc"]:
+        if S["started"] and not S["glanced"] and random.random() < 0.08:
+            S["micro"] = (random.uniform(-20, 20), random.uniform(-9, 6)); S["glanced"] = True
+            S["next_sacc"] = t + random.uniform(0.5, 0.9)
+        else:
+            S["micro"] = (random.uniform(-3.5, 3.5), random.uniform(-2.0, 2.0)); S["glanced"] = False
+            S["next_sacc"] = t + random.uniform(0.5, 2.2)
+
+    following = S["started"] and t < S["ptr_until"]
+    for i, ev in enumerate(E):
+        if following:
+            tx, ty = gaze_for(ev["cx"], ev["cy"]); rate = 10.0
+        else:
+            tx, ty = S["micro"]; rate = 20.0
+        k = 1 - math.exp(-dt * rate)
+        ev["gx"] += (tx - ev["gx"]) * k
+        ev["gy"] += (ty - ev["gy"]) * k
+        gx = ev["gx"] + 0.25 * math.sin(t * 37 + i)
+        gy = ev["gy"] + 0.2 * math.sin(t * 29 + 2 * i)
+        gl = gx * ev["s"]
+        sx, sy = 1 - abs(gx) * 0.0025, 1 - abs(gy) * 0.003
+        ev["ball"].setAttribute("transform", f"translate({gl:.2f} {gy:.2f})")
+        ev["iris"].setAttribute("transform", f"scale({sx:.4f} {sy:.4f})")
+        ev["hl"].setAttribute("transform", f"translate({gl*0.8:.2f} {gy*0.8:.2f})")
+        o = 0.0 if open_ <= 0 else clamp(open_ * (1 - gy * 0.005), 0.0, 1.12)
+        if abs(o - ev["last_o"]) > 0.0025:
+            update_lids(ev, o); ev["last_o"] = o
+        ev["brow"].setAttribute("transform", f"translate(0 {gy*0.18 + 3.5*(1-clamp(o,0,1)):.2f})")
+
+    # pupils: wide in the dark, settle after waking, then breathe gently
+    if not S["started"]:
+        target = 31.0
+    else:
+        target = 24 + 2.2 * math.sin(t * 0.41) + 1.3 * math.sin(t * 1.07 + 2) + (2.0 if following else 0.0)
+    S["pupil"] += (target - S["pupil"]) * (1 - math.exp(-dt * 1.8))
+    r = f"{S['pupil']:.2f}"
+    for ev in E: ev["pupil"].setAttribute("r", r)
+
+# ---------- input ----------
+def to_svg(evt):
+    m = svg.getScreenCTM()
+    if m is None: return None
+    pt = svg.createSVGPoint(); pt.x = evt.clientX; pt.y = evt.clientY
+    q = pt.matrixTransform(m.inverse())
+    return q.x, q.y
+
+def on_move(evt):
+    p = to_svg(evt)
+    if p is None: return
+    S["px"], S["py"] = p
+    S["ptr_until"] = S["clock"] + (1.6 if evt.pointerType == "mouse" else 1.0)
+
+def on_down(evt):
+    if not S["started"]:
+        S["started"] = True; S["t0"] = S["clock"]
+        S["next_blink"] = S["clock"] + 3.6 + random.uniform(1, 3)
+        hint.classList.remove("show"); hint.style.opacity = "0"
+        return
+    on_move(evt)
+
+def on_up(evt):
+    if evt.pointerType != "mouse":
+        S["ptr_until"] = min(S["ptr_until"], S["clock"] + 0.7)
+
+_err = [False]
+def frame(ts):
+    try:
+        step(ts / 1000.0)
+    except Exception as ex:
+        if not _err[0]:
+            _err[0] = True; window.console.error(str(ex))
+    window.requestAnimationFrame(frame_proxy)
+
+frame_proxy = create_proxy(frame)
+for name, fn in (("pointermove", on_move), ("pointerdown", on_down),
+                 ("pointerup", on_up), ("pointercancel", on_up)):
+    window.addEventListener(name, create_proxy(fn))
+
+window.requestAnimationFrame(frame_proxy)
+document.getElementById("loader").classList.add("gone")
+hint.classList.add("show")
+</script>
+</body>
+</html>
